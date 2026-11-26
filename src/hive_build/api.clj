@@ -68,11 +68,13 @@
      readme-examples run README.md's clojure blocks in a new JVM (fails)
      changelog       regenerate ./CHANGELOG.md from the release tags
      deploy          build + publish per :publish (no-op when :none)
+     verify-published fail unless the coordinate is in the registry (after deploy)
 
    Release flow (what CI runs on a push to main that touches src/deps):
      clojure -T:build verify-license :strict true
      clojure -T:build bump :level :patch
-     clojure -T:build deploy"
+     clojure -T:build deploy
+     clojure -T:build verify-published"
   (:require [clojure.string :as str]
             [hive-build.boundary.freeze :as gitf]
             [hive-build.boundary.run :as run]
@@ -116,6 +118,24 @@
   "Build the AOT no-source jar: this lib's own .class files + resources only."
   [_]
   (execute! :task/jar-aot {}))
+
+(defn uber
+  "Build the self-contained jar: this project's sources + resources with every
+   dependency jar expanded around them, under target/.
+
+   version.edn options:
+     :uber/main    a namespace symbol; names it in the manifest so java -jar
+                   works. Absent, the jar has no Main-Class.
+     :uber/aot     namespaces to AOT-compile into it. Default none: a record
+                   compiled against a protocol whose library ships as source
+                   hard-references an interface that only exists in the loader
+                   at runtime, so the jar links and then fails.
+     :uber/aliases aliases the dep basis resolves on.
+
+   Never publishes. A jar-shaped competitor to :publish, so it carries no pom
+   and no target."
+  [_]
+  (execute! :task/uber {}))
 
 (defn install
   "Build + install to the local ~/.m2 repository (offline)."
@@ -373,3 +393,14 @@
   [opts]
   (verify-license opts)
   (execute! :task/deploy (assoc opts :probe-registry? true)))
+
+(defn verify-published
+  "Fail unless the coordinate this checkout releases is in its registry.
+
+   Run after `deploy` in CI. A green deploy step is not proof of a release: a
+   runner that never picked the job up, or a deploy gated off by a missing
+   secret, reports success and publishes nothing. This asserts the effect, with
+   an authenticated probe for a private registry, whose anonymous answer (401)
+   cannot be told apart from `missing`."
+  [_opts]
+  (tools/verify-published! (tools/read-project)))

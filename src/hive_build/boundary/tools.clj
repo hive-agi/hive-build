@@ -214,6 +214,26 @@
                                 declared? (conj :provided)
                                 provided  (conj ::overlay-provided))})))
 
+(defn uber-basis
+  "The basis an uberjar pulls dependency jars from: `deps` (a parsed deps.edn
+   map, or the path to one) resolved on `aliases`.
+
+   An uberjar is self-contained, so unlike the AOT jar it must carry every dep
+   the project declares — including the ones a pom would mark provided. The
+   aliases are therefore the caller's, never an extra-paths trick."
+  [deps aliases]
+  (b/create-basis (cond-> {:project deps :user :standard}
+                    (seq aliases) (assoc :aliases (vec aliases)))))
+
+(defn project-uber-basis
+  "The uberjar basis for the repository in the current working directory: its
+   own deps.edn, on `aliases`.
+
+   Injected as :ctx/uber-basis-fn so a test can build a fixture project's
+   uberjar without reading this repository's deps.edn."
+  [aliases]
+  (uber-basis (or (io'/read-edn "deps.edn") {}) aliases))
+
 ;; ── Handlers ───────────────────────────────────────────────────────────────
 
 (defn- lib-of [ctx]
@@ -272,6 +292,61 @@
         (assoc request :repository {repo-name {:url url
                                                :username (:username creds)
                                                :password (:password creds)}})))))
+
+(defn probe-env
+  "The variables a post-deploy probe of `target` reads: the process
+   environment, falling back for a named repository to the URL in ./deps.edn
+   :mvn/repos and the credentials in ~/.m2/settings.xml, the same two places a
+   credential-free deploy resolves them from."
+  [target]
+  (let [repo-name (:target/repository-name target)
+        url (when repo-name
+              (get-in (edn/read-string (or (io'/read-text "deps.edn") "{}"))
+                      [:mvn/repos repo-name :url]))
+        creds (when repo-name (settings-credentials repo-name))
+        fallback (into {} (remove (comp str/blank? val))
+                       (cond-> {}
+                         (:target/repo-url-env target) (assoc (:target/repo-url-env target) (str url))
+                         (:target/username-env target) (assoc (:target/username-env target) (str (:username creds)))
+                         (:target/password-env target) (assoc (:target/password-env target) (str (:password creds)))))]
+    (merge fallback (io'/env-some (publish/required-env target)))))
+
+(defn published-state
+  "What the registry of `target` holds for `project`'s coordinate, probed with
+   `env` through `head-fn` (url auth -> :present | :absent | :unreachable).
+   A probe that cannot be made answers why instead of guessing."
+  [project target env head-fn]
+  (let [{:probe/keys [url auth skip]} (publish/probe-auth target env)
+        coordinate (:project/coordinate project)]
+    (or skip
+        (publish/registry-state (head-fn (naming/pom-url url coordinate) auth)
+                                (head-fn (naming/jar-url url coordinate) auth)))))
+
+(defn verify-published!
+  "Assert the EFFECT of a release: `project`'s coordinate is in its target's
+   registry. Prints the verdict and returns it; throws unless the pom and the
+   jar are both there. A package with :publish :none has nothing to verify.
+
+   `opts` may supply :env and :head-fn, so the check runs without a registry."
+  ([project] (verify-published! project {}))
+  ([project {:keys [env head-fn]}]
+   (let [target (publish/target (:project/target-id project))]
+     (if-not (:target/publishes? target)
+       (do (println "Nothing to verify:" (naming/coordinate-label (:project/coordinate project))
+                    "has :publish :none.")
+           nil)
+       (let [state (published-state project target
+                                    (or env (probe-env target))
+                                    (or head-fn io'/head-status))
+             v (publish/verdict
+                {:verify/label (str (naming/coordinate-label (:project/coordinate project))
+                                    " " (get-in project [:project/coordinate :coordinate/version]))
+                 :verify/state state})]
+         (println (:verdict/message v))
+         (when-not (:verdict/ok? v)
+           (throw (ex-info (:verdict/message v) {:reason :release/not-published
+                                                 :state state})))
+         v)))))
 
 (defn- shipped-classes
   "Internal names of the .class files already under `class-dir`."
@@ -474,6 +549,18 @@
    (fn [_ctx step]
      (b/jar {:class-dir (:step/class-dir step) :jar-file (:step/jar-file step)}))
 
+   ;; :step/main is passed as :main only when it names a namespace; b/uber
+   ;; gen-classes it into the manifest. Absent, the jar has no Main-Class and
+   ;; java -cp is the only way in, which is what a kernel jar wants.
+   :step/uber
+   (fn [ctx step]
+     (b/uber (cond-> {:class-dir (:step/class-dir step)
+                      :uber-file (:step/uber-file step)
+                      :basis ((or (:ctx/uber-basis-fn ctx) project-uber-basis)
+                              (:step/aliases step))}
+               (:step/main step) (assoc :main (:step/main step))))
+     (:step/uber-file step))
+
    :step/verify-excluded
    (fn [_ctx step]
      (let [jar-file (:step/jar-file step)
@@ -528,11 +615,14 @@
 
 (defn context
   "The execution context for `project`: the overlay an AOT compile needs (nil
-   for tasks that do not compile), and the deploy function, which is injected
-   so a release can be exercised without a registry."
+   for tasks that do not compile), the deploy function, which is injected so a
+   release can be exercised without a registry, and the uberjar basis function,
+   injected for the same reason."
   ([project] (context project nil nil))
   ([project overlay] (context project overlay nil))
-  ([project overlay deploy-fn]
+  ([project overlay deploy-fn] (context project overlay deploy-fn nil))
+  ([project overlay deploy-fn uber-basis-fn]
    {:ctx/project project
     :ctx/overlay overlay
-    :ctx/deploy-fn deploy-fn}))
+    :ctx/deploy-fn deploy-fn
+    :ctx/uber-basis-fn uber-basis-fn}))
