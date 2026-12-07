@@ -1,0 +1,147 @@
+name: hive pr-ci
+description: >-
+  Pull-request check for hive-agi Clojure repositories, shared by GitHub
+  Actions and Gitea Actions callers. Resolves the DECLARED classpath (no
+  local.deps.edn), then runs the repository's own tests. Never publishes.
+  Run it after actions/checkout.
+
+inputs:
+  java-version:
+    description: Temurin major version the suite runs on.
+    required: false
+    default: '25'
+  test-command:
+    description: Shell command that runs the suite. Empty picks it from the :test alias of deps.edn.
+    required: false
+    default: ''
+  maven-username:
+    description: Private hive-gitea registry user (pass secrets.MAVEN_USERNAME).
+    required: false
+    default: ''
+  maven-token:
+    description: Private hive-gitea registry token (pass secrets.MAVEN_TOKEN).
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+
+    - name: Setup Clojure CLI
+      shell: bash
+      env:
+        CLOJURE_CLI_VERSION: 1.12.7.1681
+      run: |
+        set -euo pipefail
+        curl -fsSL -o /tmp/clj-install.sh \
+          "https://download.clojure.org/install/linux-install-${CLOJURE_CLI_VERSION}.sh"
+        chmod +x /tmp/clj-install.sh
+        sudo /tmp/clj-install.sh
+        clojure --version
+
+    - name: Setup Babashka
+      shell: bash
+      env:
+        BABASHKA_VERSION: 1.13.230
+      run: |
+        set -euo pipefail
+        if [ ! -f bb.edn ]; then echo "no bb.edn; skipping"; exit 0; fi
+        curl -fsSL -o /tmp/bb.tar.gz \
+          "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
+        sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
+        bb --version
+
+    - name: Private-registry credentials
+      shell: bash
+      env:
+        MAVEN_USERNAME: ${{ inputs.maven-username }}
+        MAVEN_TOKEN: ${{ inputs.maven-token }}
+      run: |
+        set -euo pipefail
+        if [ -z "$MAVEN_TOKEN" ]; then echo "no registry token; public classpath only"; exit 0; fi
+        CLJ_CONFIG="${CLJ_CONFIG:-${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/clojure}}"
+        CLJ_CONFIG="${CLJ_CONFIG:-$HOME/.clojure}"
+        mkdir -p "$CLJ_CONFIG" "$HOME/.m2"
+        cat > "$CLJ_CONFIG/deps.edn" <<'EOF'
+        {:mvn/repos {"hive-gitea" {:url "https://gitea.hive-mcp.com/api/packages/hive-agi/maven"}}}
+        EOF
+        cat > "$HOME/.m2/settings.xml" <<EOF
+        <settings><servers><server>
+          <id>hive-gitea</id>
+          <username>${MAVEN_USERNAME}</username>
+          <password>${MAVEN_TOKEN}</password>
+        </server></servers></settings>
+        EOF
+
+    - name: Resolve declared classpath
+      shell: bash
+      run: |
+        set -euo pipefail
+        has_test=$(clojure -M -e '(print (boolean (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :test])))')
+        if [ "$has_test" = "true" ]; then clojure -P -M:test; else clojure -P; fi
+
+    - name: Babashka tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -f bb.edn ] || ! grep -qF 'test:bb' bb.edn; then
+          echo "no test:bb task in bb.edn; skipping"
+          exit 0
+        fi
+        bb test:bb
+
+    - name: ClojureScript tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! grep -qF ':cljs {' deps.edn; then
+          echo "no :cljs alias in deps.edn; skipping"
+          exit 0
+        fi
+        node --version
+        clojure -J-Xmx2g -M:cljs
+
+    - name: ClojureScript cold-warning gate
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -x scripts/cljs-check.sh ]; then
+          echo "no scripts/cljs-check.sh; skipping"
+          exit 0
+        fi
+        node --version
+        scripts/cljs-check.sh
+
+    - name: Test
+      shell: bash
+      env:
+        TEST_COMMAND: ${{ inputs.test-command }}
+      run: |
+        set -euo pipefail
+        if [ -n "$TEST_COMMAND" ]; then
+          echo "+ $TEST_COMMAND"
+          bash -euo pipefail -c "$TEST_COMMAND"
+          exit 0
+        fi
+        mode=$(clojure -M -e '(let [a (get-in (clojure.edn/read-string (slurp "deps.edn")) [:aliases :test])] (print (cond (:main-opts a) "main" (:exec-fn a) "exec" a "paths" :else "none")))')
+        case "$mode" in
+          main)
+            if [ -f tests-ci.edn ] && grep -qF 'kaocha.runner' deps.edn; then
+              clojure -M:test --config-file tests-ci.edn
+            else
+              clojure -M:test
+            fi ;;
+          exec) clojure -X:test ;;
+          paths) clojure -Sdeps '{:deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}}}' -M:test -m cognitect.test-runner ;;
+          *)
+            if [ -f bb.edn ] && grep -qE '^\s*\{?\s*test\s' bb.edn; then
+              bb test
+            else
+              echo "no runnable :test alias or bb test task; declared classpath resolved"
+            fi ;;
+        esac
