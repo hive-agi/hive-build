@@ -29,6 +29,13 @@ inputs:
       whose deps.edn pulls artifacts from it. Default 'false' keeps hive-gitea only.
     required: false
     default: 'false'
+  install-babashka:
+    description: >-
+      'true' installs babashka even when the repository has no bb.edn, for
+      suites whose tests shell out to bb. Default 'false' installs it only
+      when bb.edn exists.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -55,9 +62,10 @@ runs:
       shell: bash
       env:
         BABASHKA_VERSION: 1.13.230
+        INSTALL_BABASHKA: ${{ inputs.install-babashka }}
       run: |
         set -euo pipefail
-        if [ ! -f bb.edn ]; then echo "no bb.edn; skipping"; exit 0; fi
+        if [ ! -f bb.edn ] && [ "$INSTALL_BABASHKA" != "true" ]; then echo "no bb.edn; skipping"; exit 0; fi
         curl -fsSL -o /tmp/bb.tar.gz \
           "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
         sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
