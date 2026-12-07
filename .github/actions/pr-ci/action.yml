@@ -22,6 +22,20 @@ inputs:
     description: Private hive-gitea registry token (pass secrets.MAVEN_TOKEN).
     required: false
     default: ''
+  general-registry:
+    description: >-
+      'true' also configures the General Gitea Maven registry ("general-gitea",
+      api/packages/General/maven) with the same credentials, for repositories
+      whose deps.edn pulls artifacts from it. Default 'false' keeps hive-gitea only.
+    required: false
+    default: 'false'
+  install-babashka:
+    description: >-
+      'true' installs babashka even when the repository has no bb.edn, for
+      suites whose tests shell out to bb. Default 'false' installs it only
+      when bb.edn exists.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -48,9 +62,10 @@ runs:
       shell: bash
       env:
         BABASHKA_VERSION: 1.13.230
+        INSTALL_BABASHKA: ${{ inputs.install-babashka }}
       run: |
         set -euo pipefail
-        if [ ! -f bb.edn ]; then echo "no bb.edn; skipping"; exit 0; fi
+        if [ ! -f bb.edn ] && [ "$INSTALL_BABASHKA" != "true" ]; then echo "no bb.edn; skipping"; exit 0; fi
         curl -fsSL -o /tmp/bb.tar.gz \
           "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz"
         sudo tar -xzf /tmp/bb.tar.gz -C /usr/local/bin bb
@@ -61,12 +76,32 @@ runs:
       env:
         MAVEN_USERNAME: ${{ inputs.maven-username }}
         MAVEN_TOKEN: ${{ inputs.maven-token }}
+        GENERAL_REGISTRY: ${{ inputs.general-registry }}
       run: |
         set -euo pipefail
         if [ -z "$MAVEN_TOKEN" ]; then echo "no registry token; public classpath only"; exit 0; fi
         CLJ_CONFIG="${CLJ_CONFIG:-${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/clojure}}"
         CLJ_CONFIG="${CLJ_CONFIG:-$HOME/.clojure}"
         mkdir -p "$CLJ_CONFIG" "$HOME/.m2"
+        if [ "$GENERAL_REGISTRY" = "true" ]; then
+          echo "registries: hive-gitea, general-gitea"
+          cat > "$CLJ_CONFIG/deps.edn" <<'EOF'
+        {:mvn/repos {"hive-gitea" {:url "https://gitea.hive-mcp.com/api/packages/hive-agi/maven"}
+                     "general-gitea" {:url "https://gitea.hive-mcp.com/api/packages/General/maven"}}}
+        EOF
+          cat > "$HOME/.m2/settings.xml" <<EOF
+        <settings><servers><server>
+          <id>hive-gitea</id>
+          <username>${MAVEN_USERNAME}</username>
+          <password>${MAVEN_TOKEN}</password>
+        </server><server>
+          <id>general-gitea</id>
+          <username>${MAVEN_USERNAME}</username>
+          <password>${MAVEN_TOKEN}</password>
+        </server></servers></settings>
+        EOF
+          exit 0
+        fi
         cat > "$CLJ_CONFIG/deps.edn" <<'EOF'
         {:mvn/repos {"hive-gitea" {:url "https://gitea.hive-mcp.com/api/packages/hive-agi/maven"}}}
         EOF
